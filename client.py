@@ -5,6 +5,8 @@ import sys
 import hashlib
 import getpass
 import os
+import time
+import predict
 
 HOST = "127.0.0.1"
 PORT = 5001
@@ -138,13 +140,13 @@ def do_dir(soc):
 
 
 def do_upload(soc, argument):
-    # TODO (group 2) sends UPLOAD with the name and size, handles
-    # OK or EXISTS (asks user yes or no), sends the file in chunks, and
-    # reads the final reply
-
     filename = argument
 
-    #send upload request and filename and size to server
+    if not os.path.isfile(filename):
+        print(f"Error: local file '{filename}' not found.")
+        return False, 0.0, 0
+
+    # send upload request and filename and size to server
     size = os.path.getsize(filename)
     message = f'UPLOAD {filename} {size}\n'.encode()
 
@@ -152,117 +154,110 @@ def do_upload(soc, argument):
         soc.send(message)
     except OSError:
         print("Error: Lost connection to server")
-        return
+        return False, 0.0, 0
 
-    #response from server
+    # response from server
     try:
-        response =soc.recv(1024).decode().strip()
+        response = soc.recv(1024).decode().strip()
     except OSError:
         print("Error: lost connection to server")
-        return
+        return False, 0.0, 0
 
-    #if response is EXISTS, ask user if they want to overwrite the file
-    #if yes it will overwrite the file, if no it will cancel the upload
+    # if response is EXISTS, ask user if they want to overwrite the file
     if response == "EXISTS":
         answer = input(f"{filename} already exists on the server. Do you want to overwrite it? (yes/no): ")
         if answer.lower() != "yes":
             soc.send(b'NO\n')
             soc.recv(1024)
             print("Upload cancelled.")
-            return
+            return False, 0.0, 0
         else:
             try:
                 soc.send(b'YES\n')
             except OSError:
                 print("Error: lost connection to server")
-                return
+                return False, 0.0, 0
 
-    #if neither OK or EXISTS, then it will print an error message
+    # if neither OK or EXISTS, then it will print an error message
     elif response != "OK" and response != "EXISTS":
         print(f"Error: server responded with {response}")
-        return
+        return False, 0.0, 0
 
-    #opens file and sends it to the server
+    # opens file and sends it to the server
     currentupload = 0
     totalsize = os.path.getsize(filename)
 
-    file = open(filename, 'rb')
-
+    start = time.perf_counter()
     try:
-        while True:
-            section = file.read(1024)
-            if not section:
-                break
-            soc.send(section)
-    
-            currentupload += len(section)
-            print(f"Transferred {currentupload} / {totalsize} bytes", end='\r')
+        with open(filename, 'rb') as file:
+            while True:
+                section = file.read(1024)
+                if not section:
+                    break
+                soc.send(section)
+
+                currentupload += len(section)
+                print(f"Transferred {currentupload} / {totalsize} bytes", end='\r')
 
     except (ConnectionResetError, BrokenPipeError, OSError):
         print("Error: Lost connection to server during file upload.")
-        return
-    
-    file.close()
+        return False, 0.0, 0
 
-    #response from server after upload, if ok it will print successful
-    #if not it will print an error message
+    # response from server after upload
     try:
         final_response = soc.recv(1024).decode().strip()
     except OSError:
         print("Error: lost connection to server")
-        return
-    
-    if final_response == "OK":
-        print(f"\n{filename} uploaded successfully.")
+        return False, 0.0, 0
 
+    elapsed = time.perf_counter() - start
+
+    if final_response == "OK":
+        rate = (totalsize / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
+        print(f"\n{filename} uploaded successfully ({totalsize / (1024 * 1024):.2f} MiB in {elapsed:.3f} s, {rate:.2f} MiB/s).")
+        return True, elapsed, totalsize
     else:
         print(f"Error: server responded with {final_response}")
+        return False, elapsed, totalsize
 
 
     
 
 def do_download(soc, argument):
-    # TODO (group 2) sends DOWNLOAD, reads the size, receives that many bytes
-    # in chunks, and saves the file. prints any error.
-    
-    #argument is saved as filenmae
     filename = argument
 
-    #sends a download request to the server
+    # sends a download request to the server
     try:
         soc.send(f'DOWNLOAD {filename}\n'.encode())
     except OSError:
         print("Error: lost connection to server")
-        return
+        return False, 0.0, 0
 
-    #reads the expected size and response from server
+    # reads the expected size and response from server
     try:
         part1 = read_line(soc)
     except OSError:
         print("Error: lost connection to server")
-        return
+        return False, 0.0, 0
 
     if part1 is None:
         print("Error: Lost connection to server")
-        return
+        return False, 0.0, 0
 
     part2 = part1.split()
 
     if len(part2) < 2 or part2[0] != "OK":
         print(f"Error: server responded with {part1}")
-        return
+        return False, 0.0, 0
 
-    #saves expected size and creates variable for received size
     expectedsize = int(part2[1])
     receivedsize = 0
 
-    #opens a file to write the received data into
+    start = time.perf_counter()
     try:
         with open(filename, 'wb') as file:
             while receivedsize < expectedsize:
                 data = soc.recv(1024)
-
-            #if the server sends no more data, it will break the loop
                 if not data:
                     break
 
@@ -272,14 +267,17 @@ def do_download(soc, argument):
 
     except (ConnectionResetError, BrokenPipeError, OSError):
         print("Error: Lost connection to server during file download.")
-        return
+        return False, 0.0, 0
 
-    #checks if the received size matches the expected size
-    #if they do not match it will print an error
+    elapsed = time.perf_counter() - start
+
     if receivedsize != expectedsize:
         print("Error: received size does not match expected size.")
+        return False, elapsed, receivedsize
     else:
-        print(f"\n{filename} downloaded successfully.")
+        rate = (expectedsize / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
+        print(f"\n{filename} downloaded successfully ({expectedsize / (1024 * 1024):.2f} MiB in {elapsed:.3f} s, {rate:.2f} MiB/s).")
+        return True, elapsed, expectedsize
 
 
 
@@ -333,10 +331,86 @@ def do_subfolder(soc, argument):
 
 
 
-def predict_transfer_time():
-    # TODO (group 4) extra credit. calls the LLM API and shows the
-    # prediction next to the measured time
-    pass
+def predict_transfer_time(soc, argument):
+    # Usage: PREDICT <upload|download> <filename> [active_clients]
+    parts = argument.split()
+    if len(parts) not in (2, 3):
+        print("Usage: PREDICT <upload|download> <filename> [active_clients]")
+        return
+
+    direction = parts[0].lower()
+    filename = parts[1]
+    if direction not in ("upload", "download"):
+        print("Error: direction must be 'upload' or 'download'.")
+        return
+    if " " in filename:
+        print("Error: file names cannot contain spaces.")
+        return
+
+    try:
+        active_clients = int(parts[2]) if len(parts) == 3 else 1
+    except ValueError:
+        print("Error: active_clients must be an integer.")
+        return
+
+    if direction == "upload":
+        if not os.path.isfile(filename):
+            print(f"Error: local file '{filename}' not found.")
+            return
+        size_bytes = os.path.getsize(filename)
+    else:
+        size_input = input("Estimated file size in MiB (or press Enter if local copy exists): ").strip()
+        if size_input:
+            try:
+                size_bytes = int(float(size_input) * 1024 * 1024)
+            except ValueError:
+                print("Error: invalid size.")
+                return
+        elif os.path.isfile(filename):
+            size_bytes = os.path.getsize(filename)
+        else:
+            print("Error: specify size in MiB when file is not present locally.")
+            return
+
+    print(f"Requesting LLM prediction for {direction} of {filename} ({size_bytes / (1024 * 1024):.2f} MiB)...")
+    try:
+        result = predict.get_prediction(
+            direction=direction,
+            filename=filename,
+            size_bytes=size_bytes,
+            host=HOST,
+            active_clients=active_clients,
+        )
+    except Exception as exc:
+        print(f"LLM Prediction Error: {exc}")
+        return
+
+    pred_sec = result["predicted_seconds"]
+    pred_rate = result["predicted_rate_mbs"]
+    print(f"LLM Predicted Time : {pred_sec:.3f} s ({pred_rate:.2f} MiB/s)")
+    if result["reasoning"]:
+        print(f"LLM Reasoning      : {result['reasoning']}")
+
+    run_now = input("Run transfer now to compare measured vs. predicted? (yes/no): ").strip().lower()
+    if run_now != "yes":
+        return
+
+    start = time.perf_counter()
+    if direction == "upload":
+        do_upload(soc, filename)
+    else:
+        do_download(soc, filename)
+    actual_sec = time.perf_counter() - start
+    actual_rate = (size_bytes / (1024 * 1024)) / actual_sec if actual_sec > 0 else 0.0
+    error_pct = abs(actual_sec - pred_sec) / actual_sec * 100 if actual_sec > 0 else 0.0
+
+    print("\n--- Prediction vs. Measured Comparison ---")
+    print(f"File             : {filename} ({size_bytes / (1024 * 1024):.2f} MiB)")
+    print(f"Predicted Time   : {pred_sec:.3f} s ({pred_rate:.2f} MiB/s)")
+    print(f"Measured Time    : {actual_sec:.3f} s ({actual_rate:.2f} MiB/s)")
+    print(f"Absolute Error   : {abs(actual_sec - pred_sec):.3f} s ({error_pct:.1f}%)")
+    print("------------------------------------------")
+
 
 def main():
     # TODO (group 2) the input loop: reads what the user types, splits it into a
@@ -354,7 +428,7 @@ def main():
         sys.exit()
 
     #ask for command
-    print("Please enter a command (DIR, UPLOAD, DOWNLOAD, DELETE, SUBFOLDER, QUIT):")
+    print("Please enter a command (DIR, UPLOAD, DOWNLOAD, DELETE, SUBFOLDER, PREDICT, QUIT):")
 
 
 
@@ -398,6 +472,9 @@ def main():
 
         elif command == "SUBFOLDER":
             do_subfolder(soc,argument)
+
+        elif command == "PREDICT":
+            predict_transfer_time(soc, argument)
 
         else:
             print("Invalid command. Please try again.")
